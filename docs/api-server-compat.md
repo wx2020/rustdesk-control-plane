@@ -7,9 +7,9 @@
 
 ## 1. Conclusion
 
-**Yes — the vendored client contains a full HTTP API client implementation.** It is not hbbs protocol traffic: the client builds URLs by concatenating the configured `api-server` value with `/api/...` and sends ordinary HTTP requests through `reqwest` (Rust) or `package:http` (Flutter/Dart). 36 distinct method + path-template pairs exist (38 concrete call shapes after expanding `/api/audit/{conn,file,alarm}`), spread across the Flutter UI layer, the Rust background sync layer, and the legacy Sciter UI.
+**Yes — the vendored client contains a full HTTP API client implementation.** It is not hbbs protocol traffic: the client builds URLs by concatenating the configured `api-server` value with `/api/...` and sends ordinary HTTP requests through `reqwest` (Rust) or `package:http` (Flutter/Dart). The table below lists 37 concrete paths (35 if `/api/audit/{conn,file,alarm}` is collapsed into one template); counting the extra `HEAD /api/login-options` probe gives 38 method+path pairs. They are spread across the Flutter UI layer, the Rust background sync layer, and the legacy Sciter UI.
 
-**MVP is 6 method+path pairs** (the `HEAD` probe shares the `GET /api/login-options` path): `GET/HEAD /api/login-options`, `POST /api/login`, `POST /api/currentUser`, `POST /api/logout`, `GET /api/ab`, `POST /api/ab` (legacy address-book mode). "Full basic compatibility" (login + modern/shared address book + groups + heartbeat/sysinfo) is about 20 more-focused pairs; adding every optional/scenario-triggered provider brings the total to 36 templates / 38 concrete call shapes.
+**MVP is 6 method+path pairs** (the `HEAD` probe shares the `GET /api/login-options` path): `GET/HEAD /api/login-options`, `POST /api/login`, `POST /api/currentUser`, `POST /api/logout`, `GET /api/ab`, `POST /api/ab` (legacy address-book mode). "Full basic compatibility" (login + modern/shared address book + groups + heartbeat/sysinfo) is about 20 more-focused pairs; adding every optional/scenario-triggered provider brings the total to 37 paths / 38 method+path pairs.
 
 **The official OSS hbbs/hbbr has no HTTP API server at all.** In the vendored server tree the only `/api/` strings are *outbound* policy calls to this project's control plane (`vendor/rustdesk-server/src/policy.rs:80-81`). The "API server" is a separate service (Pro uses port 21114; OSS has none); the client only needs it for account, address book, groups and optional telemetry.
 
@@ -139,20 +139,19 @@ These are called by the Rust background sync loop, not by the Flutter UI. They a
 | # | Method | Path | Purpose | Auth | Key request fields | Key response fields | Source | Priority |
 |---|--------|------|---------|------|--------------------|---------------------|--------|----------|
 | 29 | POST | `/api/record?type=new|part|tail|remove&file=&offset=&length=` | Streaming session-recording upload (raw bytes) | none | raw file bytes in body; query selects phase | JSON map, optional `error` | `src/hbbs_http/record_upload.rs:27-115,117-210` | O |
-| 30 | POST | `/api/audit/conn` | Connection lifecycle audit | none | `id`,`uuid`,`peer_id`,`conn_id`,`type`,`path`,`is_file`,`info`,`nonce`, optional `conn_audit_ref` | empty on success; client retries transport/5xx within 120s and relies on a ~5 min server nonce window | `src/server/connection.rs:1471-1478,1555-1595,1618-1650`; URL template `src/common.rs:1118-1124` | O |
+| 30 | POST | `/api/audit/conn` | Connection lifecycle audit; **also** carries the Rust "session note" payload | none | lifecycle: `id`,`uuid`,`peer_id`,`conn_id`,`type`,`path`,`is_file`,`info`,`nonce`, optional `conn_audit_ref`; note variant: `{id,session_id,note}` | empty on success; client retries transport/5xx within 120s and relies on a ~5 min server nonce window | `src/server/connection.rs:1471-1478,1555-1595,1618-1650`; note variant `src/ui_session_interface.rs:593-600,2076-2079`; URL template `src/common.rs:1118-1124` | O |
 | 31 | POST | `/api/audit/file` | File-transfer audit (same template, `typ=file`) | none | as above with `path`,`is_file`,`info` | empty | `connection.rs:1482-1492` | O |
 | 32 | POST | `/api/audit/alarm` | Alarm audit (IP/ID whitelist etc.) | none | `id`,`uuid`,`typ`,`info`,`conn_id`,`nonce` | empty | `connection.rs:1575-1595` | O |
 | 33 | GET | `/api/audit/conn/active?id=&session_id=&conn_type=` | Resolve audit GUID for the "note at end of session" UI | Bearer(user) | query as shown | JSON **string** (GUID) | `flutter/lib/models/model.dart:1241-1301`; endpoint built in `src/ui_session_interface.rs:582-590`, `src/common.rs:1118-1124` | O |
-| 34 | POST | `/api/audit` | Save audit note (Rust path) | none | `{id,session_id,note}` | ignored | `src/ui_session_interface.rs:593-600,2076-2079` | O |
-| 35 | PUT | `/api/audit` | Save audit note by GUID (Flutter path) | Bearer(user) | `{guid,note}` | 200 expected | `flutter/lib/common/widgets/dialog.dart:1765-1795` | O |
+| 34 | PUT | `/api/audit` | Save audit note by GUID (Flutter path) | Bearer(user) | `{guid,note}` | 200 expected | `flutter/lib/common/widgets/dialog.dart:1765-1795` | O |
 
 ### 5.7 Deployment CLI / plugin / Web client
 
 | # | Method | Path | Purpose | Auth | Key request fields | Key response fields | Source | Priority |
 |---|--------|------|---------|------|--------------------|---------------------|--------|----------|
-| 36 | POST | `/api/devices/deploy` | `rustdesk --deploy --token …` pre-registers a device | Bearer(token) | `{id,uuid,pk}` | `{result:"OK" | ...}` | `src/ui_interface.rs:1056-1108` | O |
-| 37 | POST | `/api/devices/cli` | `rustdesk --assign --token …` sets owner/strategy/AB/group/note | Bearer(token) | `{id,uuid,user_name?,strategy_name?,address_book_name?,address_book_tag?,address_book_alias?,address_book_password?,address_book_note?,device_group_name?,note?,device_username?,device_name?}` | empty text = success, otherwise printed text | `src/core_main.rs:544-640` | O |
-| 38 | POST | `/lic/web/api/plugin-sign` | Plugin licence signing | Pro-private | plugin payload | signature | `src/plugin/callback_msg.rs:283` | O |
+| 35 | POST | `/api/devices/deploy` | `rustdesk --deploy --token …` pre-registers a device | Bearer(token) | `{id,uuid,pk}` | `{result:"OK" | ...}` | `src/ui_interface.rs:1056-1108` | O |
+| 36 | POST | `/api/devices/cli` | `rustdesk --assign --token …` sets owner/strategy/AB/group/note | Bearer(token) | `{id,uuid,user_name?,strategy_name?,address_book_name?,address_book_tag?,address_book_alias?,address_book_password?,address_book_note?,device_group_name?,note?,device_username?,device_name?}` | empty text = success, otherwise printed text | `src/core_main.rs:544-640` | O |
+| 37 | POST | `/lic/web/api/plugin-sign` | Plugin licence signing | Pro-private | plugin payload | signature | `src/plugin/callback_msg.rs:283` | O |
 
 Not called by the native client, but present in the same server ecosystem and useful as a coverage reference:
 
@@ -161,11 +160,18 @@ Not called by the native client, but present in the same server ecosystem and us
 
 ## 6. Does hbbs need to change? (forced-login dependency)
 
-**For plain API compatibility: no.** The client can log in and synchronise the address book against an HTTP API server while continuing to register with the unmodified OSS hbbs. The API token travels only in HTTP `Authorization` headers (`common.dart:2744-2748`, `core_main.rs:577`, `ui_interface.rs:1101`). In the vendored client source there is no code putting the user `access_token` into hbbs registration messages; the `--token` of `--deploy`/`--assign` is an API token sent to `/api/devices/*`, not an hbbs protocol field. The protobuf definitions now vendored under `vendor/rustdesk-server/libs/hbb_common/protos/rendezvous.proto` confirm this: `RegisterPeer` has only `id`/`serial` (lines 4-7) and `RegisterPk` has only `id`/`uuid`/`pk`/`old_id`/`no_register_device` (lines 95-101); the `token` fields at lines 25/153/221 belong to `PunchHoleRequest`, `RequestRelay` and `HealthCheck`, i.e. short-lived handshake tokens, not account tokens. (The client's own `vendor/rustdesk/libs/hbb_common` submodule is empty in this checkout, so the server-side copy is the available protocol evidence.)
+**For plain API compatibility: no.** The client can log in and synchronise the address book against an HTTP API server while continuing to use the unmodified OSS hbbs for rendezvous/relay.
 
-**For enforced "must log in before connecting": yes, hbbs must be changed.** The vendored OSS hbbs registers any peer that sends `RegisterPeer`/`RegisterPk` (`vendor/rustdesk-server/src/rendezvous_server.rs:358-377,379-465`); it has no notion of an API login session. Two ways to get enforcement:
+The user `access_token` is transported in two places — do not assume it is HTTP-only:
 
-1. **Reuse this project's existing hbbs policy hook** (lower risk for this codebase): `policy.allow(id, "register", ip)` is already called before both registration paths (`rendezvous_server.rs:361,385`) and posts `{targetId,action,sourceIp}` to `/api/policy/check` (`vendor/rustdesk-server/src/policy.rs:94-134`). Add "this device has completed API login" to that decision, backed by the API server's store. Cost: extend the policy endpoint + recompile/redeploy the already-forked server; no new server fork is introduced. Limitation: hbbs can only match by device ID/IP — it cannot validate the client's token because the client never sends it to hbbs. The client already handles a `NOT_DEPLOYED` registration response (`src/rendezvous_mediator.rs:364-375`), so the server can signal rejection through that existing path.
+- HTTP `Authorization: Bearer <access_token>` for the client-facing API calls (`flutter/lib/common.dart:2744-2748`, `core_main.rs:577`, `ui_interface.rs:1101`); the separate `--token` of `--deploy`/`--assign` is a deployment token sent to `/api/devices/*`.
+- **hbbs protocol**: `src/ui_session_interface.rs:1953` reads `access_token` and passes it through `remote.io_loop(&key,&token,…)` (`:2042`) → `Client::start` (`src/client/io_loop.rs:172-178`) → `PunchHoleRequest.token` (`src/client.rs:462-474`, sent to the rendezvous server at `:394,:483`) and `RequestRelay.token` (`src/client.rs:877-886`, sent at `:858,:886`). This is how a Pro-style server can validate the *caller's* login.
+
+It is **not** sent in `RegisterPeer`/`RegisterPk` (`src/rendezvous_mediator.rs:816-820`; proto `vendor/rustdesk-server/libs/hbb_common/protos/rendezvous.proto:4-7,95-101` has no token field there). The vendored OSS hbbs never reads the token fields in punch/relay requests (`grep -nE '\btoken\b' vendor/rustdesk-server/src/rendezvous_server.rs` → 0 hits): it checks the licence key and runs its policy hook, but accepts the connection regardless of API login. (The client's own `vendor/rustdesk/libs/hbb_common` submodule is empty in this checkout, so the server-side proto copy is the available definition evidence.)
+
+**For enforced "must log in before connecting": yes, hbbs must be changed.** Two ways:
+
+1. **Extend this project's existing hbbs policy hook** (lower risk for this codebase). `PolicyClient::decision` currently posts only `{targetId, action, sourceIp}` to `/api/policy/check` (`vendor/rustdesk-server/src/policy.rs:94-134`). It is called on registration (`rendezvous_server.rs:361,385`, action `register`) and on connection setup (`rendezvous_server.rs:751`, punch-hole, and `:538`, relay; both action `connect`). Note the `connect` checks key on the **target** peer id (`ph.id` / `rf.id`), so they can enforce "target must be logged in"; to enforce *caller* login, extend the policy request with caller id/token and have the server parse `ph.token`/`rf.token` (currently ignored). Cost: extend `policy.rs` + the control-plane check endpoint + recompile/redeploy the already-forked server; no new server fork is introduced. The client already handles a `NOT_DEPLOYED` registration response (`src/rendezvous_mediator.rs:364-375`), so registration-time rejection has an existing UI path.
 2. **Adopt a server fork such as `lejianwen/rustdesk-server`** with `MUST_LOGIN=Y` and a shared JWT key (as its README prescribes), replacing the official hbbs. Cost: lose/re-apply this repository's policy and relay patches, plus a second server image to maintain.
 
 A key operational caveat: clients can be configured with an API origin independently of the ID server; simply publishing an API server does not force anyone to use it. Enrollment must distribute the `api-server` setting (and key) to clients.
@@ -189,7 +195,7 @@ A key operational caveat: clients can be configured with an API origin independe
 
 **Risks**
 
-- A large surface (36 endpoints) written from reverse-engineered shapes; subtle status/field mismatches degrade silently in the client.
+- A large surface (37 paths / 38 method+path pairs) written from reverse-engineered shapes; subtle status/field mismatches degrade silently in the client.
 - Token storage and rate limiting become newly security-critical on the admin process.
 - Local validation cannot substitute for an official-client E2E run.
 
@@ -217,7 +223,7 @@ A key operational caveat: clients can be configured with an API origin independe
 
 ### Recommendation
 
-**Start with Route B for fast, low-risk official-client compatibility (login + address book), keep the existing control plane as the policy authority, and treat Route A as the longer-term single-database consolidation — because B's contract is already exercised upstream, whereas A means re-implementing 36 reverse-engineered endpoints and their status semantics.**
+**Start with Route B for fast, low-risk official-client compatibility (login + address book), keep the existing control plane as the policy authority, and treat Route A as the longer-term single-database consolidation — because B's contract is already exercised upstream, whereas A means re-implementing 37 reverse-engineered API paths and their status semantics.**
 
 ## 8. Most likely compatibility traps
 
@@ -226,7 +232,7 @@ A key operational caveat: clients can be configured with an API origin independe
 3. **Response envelopes are not uniform.** OIDC auth-query wraps the real JSON in a `body` string (`account.rs:190-198`); legacy AB wraps a JSON document in a `data` string (`ab_model.dart:1023-1035`); heartbeat/sysinfo use literal strings such as `SYSINFO_UPDATED` (`sync.rs:210-229`); most UI calls look for an in-band `error` key before checking HTTP status (`hbbs_http.rs:24-39`, `ab_model.dart:1024-1028`). Returning a structurally valid but differently wrapped body makes the client fail with a generic network error.
 4. **Paged list endpoints must honour `current`/`pageSize`/`total`.** The client loops until `current * 100 >= total` (`group_model.dart:108-149`, `ab_model.dart:1436-1482`); ignoring these parameters yields an incomplete group/address-book list or an infinite loop.
 5. **Heartbeat is a control channel.** `POST /api/heartbeat` can carry `disconnect[]` and `strategy.config_options` (`sync.rs:244-269,287-304`). Do not stub it with an empty `{}` if remote configuration is expected; conversely, if it is not implemented, the client treats failure as non-fatal and works offline for login/AB.
-6. **Forced login cannot be delivered by the API server alone.** hbbs registers peers without consulting it; plan the policy-hook/server-fork work explicitly (§6) rather than assuming API compatibility equals access enforcement.
+6. **Forced login cannot be delivered by the API server alone.** The client does put the access token into hbbs PunchHole/Relay requests, but OSS hbbs ignores it and registers peers without consulting the API server; plan the policy-hook/server-fork work explicitly (§6) rather than assuming API compatibility equals access enforcement.
 
 ## 9. Verification checklist (no environment-specific values)
 
