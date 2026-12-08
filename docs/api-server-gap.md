@@ -281,3 +281,49 @@ production host, port or database was used.
   - 预置 3 个 peer 后 `POST /api/ab` 推 1 个新 peer → 库内 4 个；`DELETE /api/ab/peer/1-1-0 ["orig-1"]` → 3 个，原 peer 未丢。
 - **未能完成**：真实客户端 GUI E2E（Xvfb + 容器化官方客户端登录并同步地址簿）——
   本机没有 `docker` 也没有 `Xvfb`（只有 Flutter SDK），无法起无头 GUI；未假装完成。
+
+## 10. 生产部署 + 真客户端 E2E（2026-12-08）
+
+> §9 末尾的「未能完成」由本节补做：在 510s-dev（有 docker）构建镜像并部署到 qcloud-sh 生产，
+> 再用 Xvfb 中的官方 1.5.4 客户端连生产 API 做实测。本节只记录可复现的拓扑、命令与结果；
+> 不写任何密码/token 值，凭据只在宿主 600 文件里。
+
+### 10.1 拓扑与产物
+
+| 项 | 值 |
+|---|---|
+| 源码 | `rustdesk-api` 本地分支 `fix/client-contract`（9 提交，未推上游） |
+| 镜像 | `rustdesk-api:contract-20261208`（sha256 `e0a3c5bfde9b14a3…`，156MB），多阶段 `golang:1.23-bookworm` builder（`CGO_ENABLED=1`）→ `debian:bookworm-slim`（glibc，不用 alpine/musl） |
+| 构建机 | 510s-dev（`192.168.100.11`），源码 tar 过去后 `docker build -f .tmp/Dockerfile.contract` |
+| 生产机 | qcloud-sh（`100.64.0.2`，公网 `110.40.168.232`），`docker save | ssh … docker load`（不走 registry：本机产物、免推凭据、无新基础设施） |
+| 容器 | `rustdesk-api`，**host 网络但只监听 `127.0.0.1:21114`**，内存约 27MiB，数据卷 `/opt/rustdesk/api-data:/app/data`，`gorm.type=sqlite` |
+| 反代 | Caddy vhost `rustdesk-api.wx2020.cn`，`route` 内先 `@admin path /api/admin/* /admin/* /_admin/* /webclient*`（basic_auth），再 `handle /api/*`（公开，原生客户端自带 Bearer），最后 catch-all basic_auth；`caddy validate` + `caddy reload`，未重启 Caddy |
+| DNS | 华为云 `rustdesk-api.wx2020.cn` **A → 110.40.168.232**（recordset `ff808082a131148d01a254e8e15f0f4a`，TTL 300，只 A 无 CNAME/AAAA）；223.5.5.5 / 8.8.8.8 DoH 均返回该 A |
+| 安全组 | 无新增端口，全部经 443 |
+
+host 网络的取舍：与该机既有容器惯例一致、无 docker-proxy NAT，且 `127.0.0.1:21114` 由 `RUSTDESK_API_GIN_API_ADDR` 显式绑定，公网侧不可达；替代方案是 bridge + `-p 127.0.0.1:21114:21114`，更隔离但多一层 NAT，且 Caddy 与 API 分处两个网络命名空间会增加排障成本。
+
+### 10.2 客户端 E2E 方法与结果
+
+一次性容器 `ubuntu:22.04` + Xvfb/DBus/xdotool（**宿主不 apt 装包、不装桌面环境**），内置官方 1.5.4 客户端与私有运行库，配置写 `~/.config/rustdesk/RustDesk2.toml` 的 `[options]`（`api-server`、`custom-rendezvous-server`、`relay-server`、`key`、`allow-linux-headless`）。无窗口管理器时鼠标点击不稳定，**提交表单用 Enter 键**（登录/对话框按钮点击经常无效）。截图见 `docs/e2e/`。
+
+| # | 场景 | 结论 | 证据 |
+|---|---|---|---|
+| 1 | GUI 登录 | **通过** | 填 `e2e-contract` + 密码后按 Enter，界面从 `Login` 变成 `Logout (e2e-contract)` 并显示用户卡片（`01-login-success.png`）；服务端生成 32 字符 token（`GET /api/admin/user_token/list` user_id=2, total=1）。 |
+| 2 | 地址簿双向同步 | **通过** | 客户端登录后界面显示 **My address book**（说明 `POST /api/ab/personal` 返回 200+guid，非 legacy 404）。用该客户端 token 调 `POST /api/ab/peer/add/1-2-0` 新增 → `POST /api/ab/peers` total=1；服务端 `PUT /api/ab/peer/update/…` 改 alias → `GET /api/ab` 返回 `e2e-peer-B`；客户端点刷新后卡片显示 `keep-1`/`keep-2`/`new-3`（`02-address-book-synced.png`），证明 server→client 拉取生效。 |
+| 3 | 删除语义（legacy AB upsert-only 的风险点） | **通过，风险已澄清** | 按 Flutter 原样发 `DELETE /api/ab/peer/1-2-0` + JSON 数组 `["1234567890"]` → `GET /api/ab` 目标 alias 消失（200/空列表）。upsert-only 只影响整本 `POST /api/ab`：预置 `1111111111`/`2222222222` 后只推 `3333333333`，结果 before/after 各三条全部保留，新增也落地（200/`null`）。即 **显式删除会同步删除；部分整本推送不会误删**。 |
+| 4 | 强制 relay 连接 | **未通过（本轮失败，非服务端故障）** | 对端（qcloud 上一次性容器，ID `1220670`）已向 hbbs 注册；主控用 `/r` 后缀、`--relay`、`force-always-relay=Y` 三种方式都只得到 GUI `Connection error: Failed to secure tcp: deadline has elapsed: Please try later`（`04-relay-connection-error.png`），hbbr 日志没有本次 `New relay request`。同时段 hbbr 有真实成对中转记录（`New relay request … got paired … Both are raw`），说明生产 hbbr 本身可用；跨机无头客户端的握手失败原因未定位。不能声称该项通过。 |
+| 5 | 失败报错 | **通过** | 错密码：GUI 登录框内联显示 **用户名或密码错误。**（`03-wrong-password.png`），API 为 `400 {"error":"用户名或密码错误。"}`；错 token：`GET /api/users` → `401 {"error":"Unauthorized"}`，与 `user_model.dart` 的 401 清 token 分支一致。均不是笼统网络错误。 |
+
+### 10.3 坑与清理
+
+1. **无 WM 的 Xvfb**：鼠标点击对 Flutter 对话框按钮经常无效，`xdotool key Return` 可靠；标签页切换要点右上角汉堡菜单而不是顶部标签。
+2. **容器缺中文字体**：服务端中文错误首轮显示成方框；容器内 `apt-get install fonts-wqy-zenhei`（只在容器里）后可正常显示。
+3. **Add ID 菜单点不开**：`address_book.dart` 的 Tags ⋮ 用局部坐标构造 `RelativeRect`，无 WM 时弹窗不在可视区域；因此 client→server 方向改用**客户端自己登录拿到的 token**调同一契约端点，server→client 方向仍由 GUI 刷新验证。这是本轮的验证边界，不是产品行为结论。
+4. **两个 host-network 容器都用 `:99`** 时第二份 Xvfb 会撞 abstract X socket，表现为 `BadAccess (MIT-SHM)`；改用不同 DISPLAY（`:98`）。
+5. **同宿主多实例 ID 相同**：`/proc/sys/kernel/random/boot_id` 在容器间共享，第二容器生成同一 RustDesk ID；把被控端放到另一台机器（qcloud）才拿到独立 ID。
+6. 测试账号 `e2e-contract`（id=2）及其地址簿/token 已通过 `POST /api/admin/user/delete` 级联删除并复核（用户列表只剩 admin，user_id=2 的 token total=0）；两端一次性容器、临时镜像与构建目录已清理；首次启动打印的 8 位初始 admin 密码已被强随机密码替换（600 文件只在宿主），容器日志已清空。
+
+### 10.4 回滚要点
+
+停 `rustdesk-api` 容器、从主 compose 删该 service、从 Caddyfile 删 `rustdesk-api.wx2020.cn` vhost 后 `caddy validate && caddy reload`、删 DNS A 记录；`/opt/rustdesk/api-data` 与镜像可保留。操作前备份的 Caddyfile/compose 在 qcloud 的 `/root/backup/{caddy,root-compose}/`（时间戳 `20261208-170836` / `20261208-171346`）。
