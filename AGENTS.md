@@ -49,13 +49,16 @@
 - 预览实例验证过：`ADMIN_PORT=3001 ADMIN_PASSWORD=... ADMIN_ALLOW_MEMORY_STORE=Y npm start`，静态资源 200
 - **未验证（环境阻塞，本容器无 cargo/rustc/docker/psql）**：Rust 编译、hbbs/hbbr 启动、官方客户端互操作、真实 PostgreSQL 执行、fail-open/closed 故障注入
 
-## 上游 API 审查（2026-12-08，只读）
+## 上游 API 审查与修复（2026-12-08）
 
 - 审查对象 `workspaces/rustdesk-api`（`lejianwen/rustdesk-api/v2`，`master` @ `v2.7-1-gc5687e1`），完整源码；路由总表是 `http/router/api.go`（客户端 API）+ `http/router/admin.go`（管理面），判覆盖必须先查它。
 - 契约 37 路径中：完整 13 / 部分 15 / 未实现 8 / Pro 专属 1；MVP 6 路径只有 `POST /api/logout` 完整。**五处硬伤**：`POST /api/ab/personal` 永不返回 404（legacy AB 模式不可达）、OIDC auth-query 缺 `{body:"<JSON>"}` 包装、`GET /api/login-options` 未注册 HEAD 且无 provider 时吐 `common-oidc/null`、分页绑定 `page` 而客户端发 `current`（静默只给第一页）、`POST /api/login` 无 2FA/验证码响应。详见 `docs/api-server-gap.md`。
 - **踩坑**：Gin 1.9.0 的默认 validator 读 `binding:` 标签，源码里的 `validate:"required"` 对 `ShouldBindQuery` 不生效——不要把分页错位误判成 400，它实际是静默回落到第 1 页。
 - 上游 API 自身不依赖 hbbs 版本；**强制登录（MUST_LOGIN）必须换 hbbs fork**，用官方镜像时是静默失效（hbbs 不读 PunchHole/Relay 的 token），API 不会报错。仓库的 `ws-host` 只是 Web 客户端配置，不是原生鉴权通道。
 - 本地验证套路：`go build ./cmd` 需 `GOFLAGS=-mod=mod`（`go.sum` 被 .gitignore）；`go test ./...` 仅 `lib/cache` 的 5 个 Redis 集成测试因无外部 Redis 失败；用临时 SQLite + 回环端口起实例即可 curl 验证 404/HEAD/包装/分页，验证后清理进程。`vendor/` 客户端快照 1.4.9 是语义冲突时的最终判据。
+- 后续在同一仓库的本地分支 `fix/client-contract`（origin 是上游，**未 push**）按清单完成全部非 Pro 项：37 路径覆盖率从 ✅13/⚠️15/❌8 变为 ✅36/⚠️0/❌0（plugin-sign 为 Pro N/A），MVP 6/6。逐项状态、验证证据与偏差理由见 `docs/api-server-gap.md` §9。
+- **偏差须记住**：legacy `POST /api/ab` 改 upsert-only（删除走显式 DELETE，防部分推送丢数据）；2FA 凭据只写日志、不引邮件依赖；heartbeat 指令存内存且重启清空；switch-grant 需用 deploy 登记的设备公钥验签；CORS 默认关闭。
+- 本机没有 `docker`/`Xvfb`（只有 Flutter SDK），无法做无头 GUI 客户端 E2E；API 契约只能靠单测 + curl 验证，不要声称做过客户端联调。
 
 ## 关键环境变量（完整表见 README.md）
 
