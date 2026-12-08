@@ -30,7 +30,7 @@
 - `scripts/`：`scripts/sync-server.js` 跨平台上游同步与补丁管理工具（`npm run sync:server:check` / `sync:server:apply` / `sync:server:export`）
 - `.github/workflows/upstream-sync.yml`：上游定时版本探测与补丁门禁自动化工作流
 - `vendor/rustdesk-server/.upstream-rev`：上游基准仓库、Commit、Tag 与 Patch 映射清单
-- `docs/`：`AUTHENTICATION-OAUTH.md`（Authelia 接入指南与配置范例）、`IMPLEMENTATION-TODO.md`、`OPERATIONS-RUNBOOK.md`、`SE-ARCHITECTURE.md`
+- `docs/`：`AUTHENTICATION-OAUTH.md`（Authelia 接入指南与配置范例）、`IMPLEMENTATION-TODO.md`、`OPERATIONS-RUNBOOK.md`、`SE-ARCHITECTURE.md`、`api-server-compat.md`（官方客户端 HTTP API 服务器接口清单、MVP 边界、hbbs 依赖与两条兼容路线，源码位置为单一事实源，勿在此重复）
 
 ## 核心机制
 
