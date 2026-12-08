@@ -211,3 +211,73 @@ production host, port or database was used.
 - `docs/api-server-compat.md:12`：原文 "**MVP is 6 method+path pairs** (the `HEAD` probe shares the `GET /api/login-options` path)"
   与同段"38 method+path pairs"的计数口径矛盾。按 method+path 计数，MVP 是 **7 对**（6 条路径；GET 与 HEAD 各算一对），
   已改为 "MVP is 7 method+path pairs (6 paths; GET and HEAD counted separately)"。其余各条经源码复核未发现错误。
+
+## 9. 实现状态（2026-12-08，分支 `fix/client-contract`）
+
+> 本轮在 `workspaces/rustdesk-api` 上按 §5 清单逐项修改并补回归测试。下面标记**已修 / 未修 / N/A**；
+> §1–§8 保留为修复前的基线记录。分支只留在本地，origin 是上游仓库，未 push。
+
+### 9.1 逐项状态
+
+| 档位 | # | 项目 | 状态 | 实现位置（相对 `rustdesk-api/`） |
+|---|---|---|---|---|
+| 必须 | 1 | `POST /api/ab/personal` 404 语义 | **已修** | `http/controller/api/ab.go` `Personal`：`personal=0` → 404；`personal=1` → 200+guid |
+| 必须 | 2 | OIDC auth-query `{body:"..."}` 包装 | **已修** | `http/controller/api/ouath.go` `writeOidcBody` 统一包装成功/轮询/错误 |
+| 必须 | 3 | `HEAD /api/login-options` + `common-oidc/null` | **已修** | `http/router/api.go` 注册 HEAD；`login.go` 仅在有 provider 时输出 `common-oidc/` |
+| 必须 | 4 | `current`/`pageSize` 分页与真实 `total` | **已修** | `http/request/api/page.go`；`group.go` `Users/Peers/Device`；`ab.go` `SharedProfiles/Peers` |
+| 必须 | 5 | 登录 2FA / 邮箱验证码响应路径 | **已修** | `service/user.go` 挑战存储 + `utils/totp.go`；`http/controller/api/login.go` 两阶段 |
+| 必须 | 6 | `UserPayload` 补 `display_name`/`avatar`/`verifier` | **已修** | `http/response/api/user.go` |
+| 必须 | 7 | legacy AB 不截断、不全量替换丢 peer | **已修**（见偏差说明） | `service/addressBook.go` `ListAllByUserIdAndCollectionId` / `UpsertAddressBook`；`ab.go` `Ab/UpAb` |
+| 应该 | 8 | heartbeat 控制通道 | **已修** | `service/heartbeat.go`；`http/controller/api/index.go` `Heartbeat` |
+| 应该 | 9 | 审计 note 解析与防覆盖 | **已修** | `http/controller/api/audit.go`；`service/audit.go`；`model/audit.go` 增 `Guid`/`Note` |
+| 应该 | 10 | PeerUpdate 字段白名单与类型断言 | **已修** | `http/controller/api/ab.go` `PeerUpdate`；`model/addressBook.go` 增 `Note` |
+| 应该 | 11 | Bearer 前缀校验与 CORS 白名单 | **已修** | `http/middleware/rustauth.go`；`http/middleware/cors.go`；`config/gin.go` |
+| 应该 | 12 | Web 客户端 `share_token` 空断言 | **已修** | `http/controller/api/webClient.go` `SharedPeer` |
+| 应该 | 13 | `licensed_devices` / `total` 硬编码 | **已修** | `ab.go` `Ab`（`licensed_devices`）、`SharedProfiles`/`group.go` `Device`（真实 `total`），随 #4/#7 完成 |
+| 可选 | 14 | `POST /api/ab/get` | **已修** | `http/controller/api/ab.go` `AbGet` |
+| 可选 | 15 | `POST /api/record` | **已修** | `http/controller/api/record.go` |
+| 可选 | 16 | `POST /api/switch-grant` | **已修** | `http/controller/api/switchgrant.go`（Ed25519 验签，公钥取自 deploy 登记的 `peer.pk`） |
+| 可选 | 17 | `POST /api/audit/alarm` | **已修** | `http/controller/api/audit.go`；`model/auditAlarm.go`；按 `nonce` 去重 |
+| 可选 | 18 | `GET /api/audit/conn/active` | **已修** | `http/controller/api/audit.go`，返回 JSON 字符串 GUID |
+| 可选 | 19 | `PUT /api/audit` | **已修** | `http/controller/api/audit.go` `AuditNote` |
+| 可选 | 20 | `POST /api/devices/deploy` | **已修** | `http/controller/api/devices.go`，部署 token 来自配置 |
+| 可选 | 21 | `POST /api/devices/cli` | **已修** | `http/controller/api/devices.go` `Cli` |
+| 可选 | 22 | `/lic/web/api/plugin-sign` | **N/A** | Pro 私有，按要求不实现 |
+| — | — | 未修项 | **无** | 除 N/A 外全部完成 |
+
+### 9.2 覆盖率前后对比
+
+| 口径 | 修复前 | 修复后 |
+|---|---|---|
+| 37 路径：✅ 完整 | 13 | **36** |
+| 37 路径：⚠️ 部分 | 15 | **0** |
+| 37 路径：❌ 未实现 | 8 | **0** |
+| 37 路径：🚫 / N/A | 1 | 1 |
+| method+path 对（含 HEAD，共 38 对） | 29 对可用 | **37 对可用 + 1 对 N/A** |
+| MVP（6 路径 / 7 对） | 1/6 路径完整 | **6/6 路径、7/7 对完整** |
+
+### 9.3 明确偏差与理由（没有静默改变契约）
+
+1. **legacy `POST /api/ab` 改为 upsert-only，不再整本替换删除。** 原实现配合 1000 行读上限会在客户端推送部分数据时静默删除其余 peer；
+   删除统一走显式 `DELETE /api/ab/peer/{guid}`。代价：legacy 客户端单方面删掉的 peer 不会被服务端同步删除。
+2. **2FA 凭据不通过邮件/短信投递。** 不引入 SMTP/短信依赖；邮箱验证码与 TOTP 种子写入服务日志，由外部投递系统或运维取用。
+   顶层 `type` 固定 `email_check`，`tfa_type` 为 `email_check`/`tfa_check`，与 Flutter 的 `switch(resp.type)` 严格对齐。
+3. **heartbeat 指令存内存，重启即清空**；未新增管理 UI，可由运维通过 `service.SetHeartbeatDirective` 下发。响应字段类型与客户端一致。
+4. **switch-grant 要求设备先经 `deploy` 登记公钥**；无公钥时返回 `accepted:false` + `server_time`，不会误接受未登记设备。
+5. **CORS 默认关闭**（`gin.cors-allow-origins` 留空），白名单模式下才回显 Origin；原生客户端不需要 CORS。
+6. **可选端点按最小可用实现**：record 使用本地目录分片写、audit alarm 按 nonce 去重、devices/cli 只更新字段映射中列出的项。
+
+### 9.4 验证证据（本地临时实例，全部已清理）
+
+- `GOFLAGS=-mod=mod go build ./...` → OK；`go test ./... -skip TestRedis` → 所有包通过。
+  仅跳过 `lib/cache` 的 5 个 Redis 集成测试：它们需要外部 Redis，与本次改动无关。
+- 42+ 个新增回归测试随主题提交落地，覆盖 404/200 分支、HEAD、包装层、分页翻页去重、
+  AB 增删不丢 peer、跨用户越权、two-stage 登录重放、TOTP、审计 note 防覆盖、switch-grant 验签等。
+- 临时 SQLite 实例 + 回环端口 curl 实测：
+  - `curl -I /api/login-options` → `200`；`GET /api/login-options`（无 provider）→ `[]`。
+  - `personal=1` → `200 {"guid":...}`；`personal=0` → **`404`**。
+  - `GET /api/oidc/auth-query?code=missing` → `400 {"body":"{\"error\":\"Oauth expired,please try again.\"}"}`。
+  - `GET /api/users?current=1&pageSize=1` → `admin`；`current=2&pageSize=1` → `paged-1`，两者 `total=5`。
+  - 预置 3 个 peer 后 `POST /api/ab` 推 1 个新 peer → 库内 4 个；`DELETE /api/ab/peer/1-1-0 ["orig-1"]` → 3 个，原 peer 未丢。
+- **未能完成**：真实客户端 GUI E2E（Xvfb + 容器化官方客户端登录并同步地址簿）——
+  本机没有 `docker` 也没有 `Xvfb`（只有 Flutter SDK），无法起无头 GUI；未假装完成。
