@@ -1,0 +1,213 @@
+# lejianwen/rustdesk-api vs. official client API contract — gap analysis
+
+> Scope: read-only review of the locally checked-out Go source at `rustdesk-api/`, compared path-by-path against
+> `docs/api-server-compat.md` (baseline commit `990f09f`, client snapshot 1.4.9). The client source in
+> `vendor/rustdesk/` is treated as the source of truth where the contract prose and the code disagree.
+> No production system was touched. All examples use placeholders; no deployment-specific values are recorded.
+
+## 0. Source state (verified first)
+
+- `rustdesk-api` is a full git checkout on `master` at `v2.7-1-gc5687e1` (clean tree at review time): `go.mod`,
+  `http/router/*`, `http/controller/api/*`, `model/*`, `service/*`, templates and resources are all present. Not a
+  shallow/partial copy.
+- **Route registration tables (first-hand source for coverage):**
+  - client-facing API: `rustdesk-api/http/router/api.go:14-148` (`ApiInit`, `PersonalRoutes`, `WebClientRoutes`);
+  - admin console: `rustdesk-api/http/router/admin.go:14-324`; static/web: `rustdesk-api/http/router/router.go:10-23`;
+  - engine wiring and middleware: `rustdesk-api/http/http.go:13-39` (note `g.Use(Logger, Limiter, Recovery)`; CORS is **not** registered).
+- Gin 1.9.0; its default validator reads the `binding:` tag, so `validate:"required"` in the request structs is inert
+  under `ShouldBindQuery`. This matters for pagination (see §2, rows 5/13/14/24).
+
+Build/test baseline: `go build ./cmd` succeeds. `go test ./...` — all packages pass except 5 tests in `lib/cache`
+that require an external Redis instance and time out; those are environment failures, not API failures.
+
+## 1. Coverage matrix (37 contract paths)
+
+Statuses: ✅ complete · ⚠️ route exists but semantics/fields/boundaries are incomplete · ❌ no route at all ·
+🚫 Pro-private / not part of the open-source client contract.
+
+| # | Method / path | Status | Handler (in `rustdesk-api/`) | Gap |
+|---|---|---|---|---|
+| 1 | GET + HEAD `/api/login-options` | ⚠️ | `http/router/api.go:37`; `http/controller/api/login.go:103` | GET returns a JSON array, but HEAD is **not** registered (404). With no OIDC providers the array is `["common-oidc/null"]`, which the Flutter parser treats as a decoded `null` result. |
+| 2 | POST `/api/login` | ⚠️ | `http/router/api.go:38`; `http/controller/api/login.go:29` | Password login works (`type=access_token`). `LoginForm` has no `verificationCode`/`tfaCode`/`secret` (`http/request/api/user.go:17-26`); `email_code`/`sms_code`/`tfa_code` and `email_check`/`tfa_check` responses are never produced. |
+| 3 | POST `/api/currentUser` | ⚠️ | `http/router/api.go:80`; `http/controller/api/user.go:39`; `http/response/api/user.go:17-24` | Payload has `name/email/note/is_admin/status/info` but no `display_name`, `avatar` or `verifier`; client stores empty display name/avatar. |
+| 4 | POST `/api/logout` | ✅ | `http/router/api.go:84`; `http/controller/api/login.go:134-141`; `service/user.go:197` | 200 `null`; deletes the token row and unbinds the device UUID. |
+| 5 | GET `/api/users` | ⚠️ | `http/router/api.go:88`; `http/controller/api/group.go:30` | Query struct binds `page`, client sends `current` (`http/request/api/user.go:28-33`); `accessible`/`status=1` ignored. Pagination is silently reset to page 1. |
+| 6 | POST `/api/oidc/auth` | ✅ | `http/router/api.go:45`; `http/controller/api/ouath.go:29` | Returns `{code,url}`. `apiDomain` in the client body is unused, harmless. |
+| 7 | GET `/api/oidc/auth-query` | ⚠️ | `http/router/api.go:47`; `http/controller/api/ouath.go:63-137` | **No `{body:"<JSON string>"}` wrapper**: both the success `LoginRes` and the "in progress" `{error:"No authed oidc is found"}` are sent unwrapped. The Rust client deserializes `HttpResponseBody{body:String}` and fails → OIDC login cannot complete. |
+| 8 | GET `/api/ab` | ⚠️ | `http/router/api.go:97`; `http/controller/api/ab.go:32` | `{data:"<JSON string>"}` wrapper is correct; `licensed_devices` is commented out; reads only `page=1,size=1000` (`ab.go:35`). |
+| 9 | POST `/api/ab/get` | ❌ | — | No route registered (legacy Sciter pull). |
+| 10 | POST `/api/ab` | ⚠️ | `http/router/api.go:99`; `http/controller/api/ab.go:69`; `service/addressBook.go:55` | Wrapper/200-`null` correct, but `UpdateAddressBook` deletes every DB peer absent from the uploaded list; combined with the 1000-row read cap in row 8, a >1000-peer book is truncated on the next push. |
+| 11 | POST `/api/ab/settings` | ✅ | `http/router/api.go:112`; `http/controller/api/ab.go:371` | `{max_peer_one_ab:0}`. |
+| 12 | POST `/api/ab/personal` | ⚠️ | `http/router/api.go:110`; `http/controller/api/ab.go:337` | **Never returns 404.** `personal=1` → 200 `{guid,...}`; `personal=0` → 200 `null`. The client's legacy-mode discriminator (`404`) is unreachable, so legacy AB mode can never be selected. |
+| 13 | POST `/api/ab/shared/profiles` | ⚠️ | `http/router/api.go:114`; `http/controller/api/ab.go:389` | Ignores `current`/`pageSize`; `total` is hardcoded `0` (`ab.go:443-446`); `note`/`info` fields are empty. |
+| 14 | POST `/api/ab/peers` | ⚠️ | `http/router/api.go:116`; `http/controller/api/ab.go:536` | Ignores `current`/`pageSize`; calls service with fixed `(1,1000)` (`ab.go:551`). |
+| 15 | POST `/api/ab/tags/:guid` | ✅ | `http/router/api.go:118`; `http/controller/api/ab.go:112` | Read privilege checked. |
+| 16 | POST `/api/ab/peer/add/:guid` | ✅ | `http/router/api.go:120`; `http/controller/api/ab.go:570` | Write privilege checked. |
+| 17 | PUT `/api/ab/peer/update/:guid` | ⚠️ | `http/router/api.go:124`; `http/controller/api/ab.go:674` | Only `password/hash/tags/alias` are applied (`ab.go:710`); `note/username/hostname/platform` edits are silently dropped. `fid.(string)` (`ab.go:702`) panics on a numeric id. |
+| 18 | DELETE `/api/ab/peer/:guid` | ✅ | `http/router/api.go:122`; `http/controller/api/ab.go:626` | Full-control privilege checked. |
+| 19 | POST `/api/ab/tag/add/:guid` | ✅ | `http/router/api.go:126`; `http/controller/api/ab.go:141` | — |
+| 20 | PUT `/api/ab/tag/rename/:guid` | ✅ | `http/router/api.go:128`; `http/controller/api/ab.go:190` | — |
+| 21 | PUT `/api/ab/tag/update/:guid` | ✅ | `http/router/api.go:130`; `http/controller/api/ab.go:242` | — |
+| 22 | DELETE `/api/ab/tag/:guid` | ✅ | `http/router/api.go:132`; `http/controller/api/ab.go:288` | — |
+| 23 | GET `/api/device-group/accessible` | ⚠️ | `http/router/api.go:91`; `http/controller/api/group.go:138` | Admin-only; `total` hardcoded `0`; `current`/`pageSize` ignored. Client tolerates failure, so this degrades rather than breaks. |
+| 24 | GET `/api/peers` | ⚠️ | `http/router/api.go:89`; `http/controller/api/group.go:74`; `http/request/api/user.go:34-39` | Same `page` vs `current` mismatch as row 5; `status=1`/`accessible` ignored. |
+| 25 | POST `/api/heartbeat` | ⚠️ | `http/router/api.go:31`; `http/controller/api/index.go:41` | Only refreshes `LastOnlineTime`; always returns `{}`. No `sysinfo` force-resync, `disconnect[]`, `strategy.config_options` or `modified_at` — remote configuration is never delivered. Client treats heartbeat failure as non-fatal. |
+| 26 | POST `/api/sysinfo` | ✅ | `http/router/api.go:60`; `http/controller/api/peer.go:26` | Literal `SYSINFO_UPDATED`; ownership inferred from login log by UUID/device id. |
+| 27 | POST `/api/sysinfo_ver` | ✅ | `http/router/api.go:61`; `http/controller/api/peer.go:70` | Plain version text (plus a second line with start time) — client compares strings. |
+| 28 | POST `/api/switch-grant` | ❌ | — | No route (`sync.rs` switch flow). |
+| 29 | POST `/api/record` | ❌ | — | No route for session-recording upload. |
+| 30 | POST `/api/audit/conn` | ⚠️ | `http/router/api.go:71`; `http/controller/api/audit.go:26`; `http/request/api/audit.go:7-17` | Lifecycle audit works (fire-and-forget from client). The note variant `{id,session_id,note}` has no `note` field; its `action==""` branch writes empty `FromPeer`/`FromName` over the existing row, so notes are lost/corrupt. |
+| 31 | POST `/api/audit/file` | ✅ | `http/router/api.go:73`; `http/controller/api/audit.go:71` | Client ignores the response body; the `{code:0,...}` envelope is harmless. |
+| 32 | POST `/api/audit/alarm` | ❌ | — | No route. |
+| 33 | GET `/api/audit/conn/active` | ❌ | — | No route (Flutter "note at end of session" lookup). |
+| 34 | PUT `/api/audit` | ❌ | — | No route (Flutter note save). |
+| 35 | POST `/api/devices/deploy` | ❌ | — | No route. |
+| 36 | POST `/api/devices/cli` | ❌ | — | No route. |
+| 37 | POST `/lic/web/api/plugin-sign` | 🚫 | — | Pro-private plugin licence signing; not needed by the open-source client. |
+
+**Counts:** ✅ 13 · ⚠️ 15 · ❌ 8 · 🚫 1 = 37 paths.
+**MVP (6 paths / 7 method+path pairs):** `GET`/`HEAD /api/login-options` ⚠️, `POST /api/login` ⚠️,
+`POST /api/currentUser` ⚠️, `POST /api/logout` ✅, `GET /api/ab` ⚠️, `POST /api/ab` ⚠️ —
+**只有 1/6 完全完整**； the six paths all have handlers, so the gaps are semantic, not missing routes.
+
+## 2. Semantic核对（重点，运行时实证）
+
+All checks below were run against a temporary SQLite instance on a loopback port with a disposable config; no
+production host, port or database was used.
+
+1. **`POST /api/ab/personal` 的 404 语义缺失（最严重）。** `ab.go:346-356` has only two branches, both `c.JSON(200, ...)`.
+   Observed: `personal=1` → `200 {"guid":"<gid>-<uid>-0",...}`; `personal=0` → `200 null`. Client
+   `flutter/lib/models/ab_model.dart:262-286` treats **404** as "legacy mode" and `guid` presence as "modern mode";
+   a 200 with `null` leaves `_personalAbGuid=null` while still continuing in non-legacy mode. There is no config that
+   yields 404, so legacy AB is unreachable. 400/401 side effects elsewhere are correct in the client: 401 wipes token
+   *and* AB/group caches (`user_model.dart:85-87`), 400 wipes only the token — the server's `{"error":...}` envelope at
+   `http/response/response.go:45-49` and the RustAuth 401 envelope make these distinguishable.
+2. **`GET /api/login-options` 必须支持 HEAD。** Only `frg.GET` is registered (`api.go:37`); Gin's `GET` shortcut does not
+   register HEAD (`gin@v1.9.0/routergroup.go:116-118`), so `HEAD .../api/login-options` → **404 text/plain** in the local
+   test. Note: client 1.4.9's Rust probe (`hbbs_http/http_client.rs:125-200`) only checks the transport result of
+   `client.head(url).send()` and not the status code, so a 404 response usually still "works" as a TLS probe — but it
+   violates the contract and a proxy that rejects HEAD outright would break the fallback chain. Also observed
+   `GET → 200 ["common-oidc/null"]` with no providers: `login.go:108-118` always emits `common-oidc/` +
+   `json.Marshal(nil)`; Flutter `user_model.dart` `queryOidcLoginOptions` decodes that suffix and returns `null`
+   where a `List<dynamic>` is expected.
+3. **包装格式。** Legacy AB `GET /api/ab` correctly returns `{"data":"<JSON string>"}` (observed
+   `{"data":"{\"tag_colors\":\"{}\"}"}` on an empty book) and `POST /api/ab` accepts the same shape, returning 200
+   `null`. But OIDC auth-query has **no** `body` wrapper: observed `400 {"error":"Oauth expired,please try again."}`;
+   the success path at `ouath.go:132-137` likewise returns a bare `LoginRes`, while
+   `src/hbbs_http/account.rs:179-199` requires `{"body":"<JSON string>"}` (and the "not yet authed" error must be
+   inside that string). Heartbeat `{}` and sysinfo literal `SYSINFO_UPDATED` are correct in shape, but heartbeat is an
+   empty stub — see row 25.
+4. **URL 形态。** The client strips a trailing slash and rewrites `https://host:21114` to `https://host`
+   (`src/common.rs:1047-1062`; `flutter/lib/common.dart:3635-3641`). The API does not depend on the absolute URL for
+   these client flows; the configured `rustdesk.api-server` value is used for web-client config/advertising, not for
+   signing or validating client requests. Publishing a normal TLS URL with a working HEAD is sufficient.
+5. **access_token 生命周期。** Issued at `service/user.go:97-106` and `lib/jwt/jwt.go:26-43`: HS256 JWT when
+   `jwt.key` is configured (matching the hbbs fork), otherwise `md5(username + time.Now().String())`. Stored verbatim in
+   `user_tokens.token` with `expired_at` (default 168 h); `InfoByAccessToken` rejects expired rows (`service/user.go:74-85`);
+   `Logout` deletes the row; `AutoRefreshAccessToken` (`service/user.go:504-511`) silently extends expiry on use.
+   Bearer parsing in `http/middleware/rustauth.go:13-30` just strips the first 7 characters — it never checks the
+   `Bearer ` prefix, but an empty `Bearer ` is 401 (observed `{"error":"Unauthorized"}`), which is the client's
+   expected reset signal. When `jwt.key` is set, a failed `VerifyJWT` error is discarded and only `uid==0` is checked;
+   the DB token remains authoritative.
+6. **分页/gzip。** Client sends `current`/`pageSize` and loops while `current*100 < total`; server request structs bind
+   `page` (`http/request/api/user.go:28-39`) and `validate:"required"` is inert under Gin's `binding:` tag, so the
+   mismatch is **silent**, not a 400. Local test with 4 users: both `?current=1&pageSize=1` and `?current=2&pageSize=1`
+   returned the same first user with `total:4` — the client would loop 4 times and see only 1 user. Same bug in
+   `POST /api/ab/peers` (fixed `(1,1000)`) and `total:0` hardcodes in shared profiles/device groups. `GET /api/ab` with
+   `Accept-Encoding: gzip` returned plain JSON with no `Content-Encoding` header; harmless (the hint is optional), but
+   no gzip support exists server-side.
+7. **错误响应形态。** `response.Error` → HTTP 400 `{"error":"..."}` (observed on malformed AB data), RustAuth →
+   HTTP 401 `{"error":"Unauthorized"}`. Both are client-recognizable. Caveats: validation errors leak raw engine text
+   (e.g. `invalid character 'o' in literal null`), and some handlers return `200 {"code":0,...}` envelopes where the
+   contract expects an empty body — tolerated by the native client on fire-and-forget calls, but not uniform.
+
+## 3. 鉴权与安全
+
+- **默认管理员**：首次迁移创建 `admin` + 8 位随机口令，口令只打印到日志（`cmd/apimain.go:270-295`）；口令用 bcrypt
+  落库（`utils/password.go:10-38`），可用 CLI `reset-admin-pwd` 重置。口令不参与 API 客户端登录之外的管理面鉴权。
+- **token 存储/撤销**：明文 token 存 DB（见 §2.5），登出删行；无多设备强制失效接口（管理端 `user_token` 可批量删）。
+  JWT 模式与 hbbs fork 共用密钥时，改密钥会使所有已签发 token 失效。
+- **越权**：`CheckGuid` (`ab.go:484-521`) 校验 gid/uid/cid 一致性；`CheckUser{Read,Write,FullControl}Privilege`
+  (`service/addressBook.go:263-271`) 基于共享规则；未发现"用 A 的 token 直接读 B 的地址簿"的路径。但
+  `UpdateAddressBook` 按 `user_id` 全量替换，且读侧 1000 行上限，属于自身数据丢失风险而非越权。
+- **CORS**：`http/middleware/cors.go` 实现了中间件但 `http/router/api.go:16` 中注册被注释；原生客户端不受影响，浏览器
+  Web 客户端需同源或由反代补头。该中间件还会把 `Origin` 原样回显，启用前应改为白名单。
+- **输入校验**：`http/controller/api/webClient.go:51-55` 对 `share_token` 做无检查的类型断言，畸形 JSON 触发 panic
+  （由 gin.Recovery 转 500）；`/upload` 为公开 StaticFS（`api.go:104`），上传接口本身已注释；
+  `/api/admin/user/register` 无鉴权，是否开放取决于 `app.register`（默认 false）。审计端点按契约无鉴权，服务端也不校验
+  `nonce`，仅作日志采集。
+- **管理面暴露**：`/_admin` 静态后台与 API 共监听（`http/router/router.go:22`），Swagger 由 `show-swagger` 控制，
+  必须在反代层单独保护，不能因为 API 主机公开就一并放行。
+
+## 4. hbbs fork 依赖边界（严格区分）
+
+- **API 自身能独立工作**：`/api/login`、`/api/currentUser`、`/api/ab/*`、heartbeat/sysinfo、audit 等都是 HTTP
+  接口，与 hbbs 镜像版本无关；用官方 OSS hbbs 也能登录并同步地址簿。
+- **必须换 fork 才能生效**：强制登录（`MUST_LOGIN=Y`）与 hbbs 侧的 token 校验。客户端把 `access_token` 放进
+  `PunchHoleRequest.token` / `RequestRelay.token`（`src/client.rs:462-474, 877-886`），但官方 hbbs 不读这两个字段，
+  且 `RegisterPeer`/`RegisterPk` 根本没有 token 字段。因此**用官方镜像时"必须先登录才能连接"是静默失效**（没有报错、
+  未登录设备照常注册/连接），不是 API 报错。要落地需 lejianwen/rustdesk-server fork + API `jwt.key` 与 fork 同密钥；
+  若密钥不一致，`RustAuth` 会 401，这是显式失败而非静默失效。
+- **WebSocket**：仓库 README 的 `ws-host` 只是写入 Web 客户端 JS 配置的自定义 WS Host
+  (`http/controller/web/index.go:25`)，不是原生客户端与 hbbs 之间的鉴权通道，也不依赖 fork。
+- **两条 hbbs 改造路线**（与契约文档 §6 一致）：扩展既有 policy hook，或整包换 fork；后者需重新验证既有 policy/relay 补丁。
+
+## 5. 改动清单（按优先级，含相对工作量）
+
+### 必须改（否则客户端主流程不可用）
+
+| 改动 | 工作量 | 涉及文件 |
+|---|---|---|
+| `POST /api/ab/personal`：`personal=0` 返回 404，`personal=1` 返回 200+guid；不得再返回 200 `null` | S | `http/controller/api/ab.go:337-358` |
+| OIDC auth-query 全部响应包一层 `{"body":"<JSON>"}`（含 "No authed oidc is found" 的轮询态） | M | `http/controller/api/ouath.go:63-137` |
+| 注册 `HEAD /api/login-options`（200，与 GET 同体）；无 provider 时不输出 `common-oidc/` | S | `http/router/api.go:37`; `http/controller/api/login.go:103-123` |
+| 分页统一用 `current`/`pageSize`：users、peers、ab/peers、shared/profiles、device-group，并返回真实 `total` | M | `http/request/api/user.go:28-39`; `http/controller/api/group.go:30,74,138`; `http/controller/api/ab.go:389,536` |
+| `POST /api/login` 支持 `email_code`/`sms_code`/`tfa_code` 与 `email_check`/`tfa_check`/`secret`/`tfa_type`（若启用 2FA/邮箱验证则是硬需求） | L | `http/request/api/user.go:17-26`; `http/controller/api/login.go:29-92`; `service/user.go`; `model/user.go` |
+| `UserPayload` 补 `display_name`/`avatar`/`verifier` | S | `http/response/api/user.go:17-30`; `model/user.go` |
+| 去掉 legacy AB 的 1000 行读上限，或让全量替换只覆盖本次读取的页（防止 >1000 时被清空） | M | `http/controller/api/ab.go:32-56`; `service/addressBook.go:55-103` |
+
+### 应该改（体验、控制通道或安全）
+
+| 改动 | 工作量 | 涉及文件 |
+|---|---|---|
+| heartbeat 实现 `sysinfo`/`disconnect[]`/`strategy.config_options`/`modified_at` 响应字段 | M–L | `http/controller/api/index.go:41-63`; `model/serverCmd.go`; `service/` |
+| 审计 note 变体解析 `note` 字段；避免 `action==""` 分支用空值覆盖既有行 | M | `http/request/api/audit.go:7-17`; `http/controller/api/audit.go:45-57` |
+| `PeerUpdate` 支持 `note/username/hostname/platform`，`fid` 用安全类型断言 | S | `http/controller/api/ab.go:674-727` |
+| Bearer 严格校验 `Bearer ` 前缀；CORS 改白名单后再启用 | S | `http/middleware/rustauth.go:13-30`; `http/middleware/cors.go`; `http/router/api.go:16` |
+| Web 客户端 `share_token` 增加存在性/类型检查 | S | `http/controller/api/webClient.go:51-55` |
+| shared profiles / device-group 去硬编码 `total:0`，`GET /api/ab` 补 `licensed_devices` | S | `http/controller/api/ab.go:389-447`; `http/controller/api/group.go:138-150` |
+| 审计/组端点按需加输入校验与限流，错误文案不再回显底层异常原文 | S | `http/response/response.go:45-49`; `http/controller/api/audit.go` |
+
+### 可选（仅当要求 37 路径 / 38 method+path 满覆盖）
+
+| 改动 | 工作量 | 涉及文件 |
+|---|---|---|
+| `POST /api/ab/get`（legacy Sciter 拉取） | S | `http/router/api.go`; `http/controller/api/ab.go` |
+| `POST /api/record` 分片录制上传（raw bytes + query 阶段） | L | 新 controller/service |
+| `POST /api/switch-grant` Ed25519 验签 + `accepted`/`server_time` | M | 新 controller; `lib/jwt`-like key handling |
+| `POST /api/audit/alarm`、`GET /api/audit/conn/active`、`PUT /api/audit` | M | `http/controller/api/audit.go`; `http/router/api.go` |
+| `POST /api/devices/deploy`、`POST /api/devices/cli`（部署 token） | M | 新 controller + token 模型 |
+| `/lic/web/api/plugin-sign`（Pro 私有，通常不需要） | — | 不适用 |
+
+## 6. 本地验证记录（可复现、无环境特定值）
+
+- `go build ./cmd` 成功；`go test ./...` 仅 `lib/cache` 的 5 个 Redis 集成测试因无外部 Redis 超时失败，其余包全绿。
+- 用临时 SQLite + 回环端口起实例，逐个 curl 验证：
+  - `HEAD /api/login-options` → 404 `text/plain`；`GET` → 200 `["common-oidc/null"]`（无 OIDC 配置）。
+  - `POST /api/ab/personal` → 200 带 guid；`personal=0` 的另一实例 → 200 `null`；两者均非 404。
+  - `GET /api/users?current=1&pageSize=1` 与 `current=2&pageSize=1` → 同一条首记录、`total=4`（4 个测试用户）。
+  - `POST /api/ab` 畸形 data → 400 `{"error":"..."}`；空 Bearer 调 `currentUser` → 401 `{"error":"Unauthorized"}`。
+  - `GET /api/ab` 带 `Accept-Encoding: gzip` → 无 `Content-Encoding` 头，返回纯 JSON。
+  - `GET /api/oidc/auth-query` → 400 `{"error":"..."}`（无 `body` 包装）。
+- 验证结束后进程与临时文件均已清理；未连接任何生产 hbbs，未占用生产端口。
+
+## 7. 结论
+
+按"登录 + 现代/旧版地址簿"这一实用范围，上游镜像已经能跑；但若按契约 37/38 严格核对，它不是即插即用：
+地址簿模式判定、OIDC 包装、分页、HEAD 探测和 2FA 五处必须先修，强制登录还另需 hbbs fork 配合。
+
+## 8. 对契约文档的修正
+
+- `docs/api-server-compat.md:12`：原文 "**MVP is 6 method+path pairs** (the `HEAD` probe shares the `GET /api/login-options` path)"
+  与同段"38 method+path pairs"的计数口径矛盾。按 method+path 计数，MVP 是 **7 对**（6 条路径；GET 与 HEAD 各算一对），
+  已改为 "MVP is 7 method+path pairs (6 paths; GET and HEAD counted separately)"。其余各条经源码复核未发现错误。
