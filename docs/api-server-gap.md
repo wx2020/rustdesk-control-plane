@@ -327,3 +327,29 @@ host 网络的取舍：与该机既有容器惯例一致、无 docker-proxy NAT�
 ### 10.4 回滚要点
 
 停 `rustdesk-api` 容器、从主 compose 删该 service、从 Caddyfile 删 `rustdesk-api.wx2020.cn` vhost 后 `caddy validate && caddy reload`、删 DNS A 记录；`/opt/rustdesk/api-data` 与镜像可保留。操作前备份的 Caddyfile/compose 在 qcloud 的 `/root/backup/{caddy,root-compose}/`（时间戳 `20261208-170836` / `20261208-171346`）。
+
+### 10.5 WebSocket 放行 + 强制 relay 复测（2026-12-09）
+
+**安全组/端口**：qcloud-sh 与本案容器均**无**腾讯云 CLI 或凭据（`which tccli` 空、`/root/.tccli` 不存在、无 `TENCENTCLOUD_*` 环境变量），所以没走 API 改安全组。但从 510s-dev 直连出口实测 `110.40.168.232` 的 21118/21119 已是**真实可达**：不是 `/dev/tcp` 假阳性，而是对两口发 HTTP Upgrade 后都收到 `HTTP/1.1 101 Switching Protocols` + `sec-websocket-accept`。本机 `ss` 也确认 hbbs 监听 21118、hbbr 监听 21119，生产容器未重启。若需在控制台显式固化，只加两条（不动既有规则）：
+
+| 协议 | 端口 | 源 | 备注 |
+|---|---|---|---|
+| TCP | 21118 | `0.0.0.0/0` | RustDesk hbbs WebSocket |
+| TCP | 21119 | `0.0.0.0/0` | RustDesk hbbr WebSocket |
+
+**强制 relay 复测（通过）**：照 `homelab-docs/runbooks/rustdesk-control-plane-e2e.md` §7 的双容器方案重跑——510s-dev 上一次性 `rd-hbbs`（`ALWAYS_USE_RELAY=Y`、`-r 127.0.0.1:21130`）/`rd-hbbr`（`-p 21130`，`RUST_LOG=debug`）；被控 GUI 容器在 510s-dev，主控 GUI 容器在 qcloud-sh，经本容器 SSH `-L/-R` 隧道（远端用 22116/22130 避开生产 21116）+ qcloud 临时 `192.168.100.11/32` 别名与用户态 TCP 转发。
+
+- 被控 ID `1769386561`，主控连接 `1769386561/r`；永久密码经 `rustdesk --password` 写入（`Done!`）。
+- 主控客户端日志：`#1 request relay attempt, id: 1769386561, uuid: 46198925-b1e1-4350-9fda-1e57850ecaba, relay_server: 192.168.100.11:21130, secure: true`；`96.176191ms used to establish Relay connection with TCP punch`；`Received first video frame`。
+- 本次 rd-hbbr 日志（ strongest ）：`New relay request 46198925-… from [::ffff:192.168.100.11]:43993` → `Relayrequest 46198925-… from [::ffff:192.168.100.11]:44206 got paired` → `Both are raw`。rd-hbbs 日志 `ALWAYS_USE_RELAY=Y`、`relay-servers=["127.0.0.1:21130"]`。
+- 截图 `docs/e2e/05-relay-forced-controller.png`：主控窗口标签 `1769386561/r`，画面里是被控端 Xvfb 的 xlogo/X 与 xclock。
+- 上一轮 `Failed to secure tcp` 的原因在复测中定位为**客户端 key 用错**：首轮把生产 hbbs 的公钥填给了本地测试 hbbs，客户端报 `Key mismatch(2)`；改用本地 hbbs 自己的公钥后即连成。不是 relay 通道问题。
+
+**WebSocket 客户端实测（未通过，如实记录）**：`allow-websocket = 'Y'`（来自 `consts.dart` 的 `kOptionAllowWebSocket`）写入 `[options]` 后，客户端确实改走 WS：
+
+- 日志 `start tcp: ws://192.168.100.11:21118`（IP+21116 配置被 client 自动 +2 成 WS 口）；域名写法 `ws://qcloud.wx2020.cn/ws/id` 会先吃 Caddy 的 `308 → https`，必须显式用 IP 或端口。
+- hbbs 侧有对应连接：`Tcp connection from …:52786, ws: true` → `Server handshake done.`（同一轮生产 hbbs/hbbr 未重启）。
+- 但随后客户端报 `unknown RegisterPkResponse`，紧接着 `WebSocket protocol error: Connection reset without closing handshake`、`rendezvous mediator error: WebSocket protocol error`；hbbs 在同一毫秒记 `Tcp connection … closed`。生产 IP `110.40.168.232:21118`、本地测试 hbbs、带/不带 `-k`、带/不带 `ws://` 前缀四种组合都复现同一错误。
+- 结论：**WS 传输层已打通（端口与握手都验过），但 1.5.4 客户端在该服务端的 WS 注册阶段失败，WS 模式当前不可用**；不再继续改生产配置去凑通，未把「生产 hbbr 有别的配对」当成本项证据。
+
+清理：两端一次性容器、镜像、SSH 隧道、qcloud loopback 别名与转发进程、临时目录全部删除；510s-dev 与 qcloud 容器清单/端口复核回基线，生产 hbbs/hbbr uptime 未变。
