@@ -353,3 +353,38 @@ host 网络的取舍：与该机既有容器惯例一致、无 docker-proxy NAT�
 - 结论：**WS 传输层已打通（端口与握手都验过），但 1.5.4 客户端在该服务端的 WS 注册阶段失败，WS 模式当前不可用**；不再继续改生产配置去凑通，未把「生产 hbbr 有别的配对」当成本项证据。
 
 清理：两端一次性容器、镜像、SSH 隧道、qcloud loopback 别名与转发进程、临时目录全部删除；510s-dev 与 qcloud 容器清单/端口复核回基线，生产 hbbs/hbbr uptime 未变。
+
+### 10.6 WS 注册失败根因（2026-12-09，源码 + 裸帧实证）
+
+**一句话根因**：OSS `hbbs` 的 **TCP/WS 路径对 `RegisterPk` 直接回 `NOT_SUPPORT(=6)`**，而桌面客户端在 WS 上正好走这条路径；客户端只识别 OK/UUID_MISMATCH/NOT_DEPLOYED，收到 6 就打 `unknown RegisterPkResponse` 并断链。**不是路径、子协议、版本错配或反代问题**；官方定义 `allow-websocket` 只支持 **Pro server ≥ 1.5.7**，OSS hbbs 1.1.16 本就不支持原生客户端 WS 注册。
+
+源码证据（均在 `vendor/` 快照内，可读）：
+
+| 事实 | 位置 |
+|---|---|
+| WS 监听 = `port+2`（21116→21118）；`accept_hdr_async` 回调**只读 X-Real-IP/X-Forwarded-For**，不校验路径、不协商 `Sec-WebSocket-Protocol`；循环只处理 `Message::Binary`，protobuf 字节直接进 `handle_tcp(..., ws=true)` | `vendor/rustdesk-server/src/rendezvous_server.rs:118`, `:1200-1260` |
+| `handle_tcp` 的 `RegisterPk` 分支：`let res = register_pk_response::Result::NOT_SUPPORT; … send_to_sink` | `vendor/rustdesk-server/src/rendezvous_server.rs:601-609` |
+| 对照：`handle_udp` 的 `RegisterPk` 分支才做真正的 uuid/pk 校验并返回 `OK` | `vendor/rustdesk-server/src/rendezvous_server.rs:379-465` |
+| protobuf：`RendezvousMessage.register_pk=15`、`register_pk_response=16`；`RegisterPkResponse.Result.NOT_SUPPORT=6` | `vendor/rustdesk-server/libs/hbb_common/protos/rendezvous.proto:95-116`, `:243-268` |
+| 客户端收到未知 enum 即打 `unknown RegisterPkResponse`（1.4.9 快照在 `:378`；1.5.4 二进制为 `:579`） | `vendor/rustdesk/src/rendezvous_mediator.rs:350-379` |
+| 客户端 `check_ws`：IP → `ws://IP:21118`（无路径），域名 → `ws(s)://domain/ws/id`（relay 为 `/ws/relay`）；`ws_config=None`，无子协议 | 上游 `rustdesk/hbb_common/src/websocket.rs:350-415`（`vendor/rustdesk/libs/hbb_common` 是空子模块） |
+| 官方参数说明：`allow-websocket` 仅 client ≥1.4.0 **且 Pro server ≥1.5.7**，WS 只支持 relay；OSS 文档说 21118/21119 是「用于 web client」，不用 web client 时应关闭 | `rustdesk.com/docs/en/self-host/client-configuration/advanced-settings#allow-websocket`、`.../rustdesk-server-oss/install#firewall` |
+
+**裸帧实证**（本地一次性 hbbs，`RUST_LOG=debug`，不做 MITM）：Python 直接对 `192.168.100.11:21118` 做 WS Upgrade（返回 `101`），发一帧 protobuf `RendezvousMessage{register_pk{id,uuid,pk}}`（字段 15，WS binary frame，带 mask），收到响应帧 `82 05 82 01 02 08 06` → payload `82 01 02 08 06` = 字段 16 `register_pk_response`、内嵌字段 1 `result` = **6 (NOT_SUPPORT)**；hbbs 同毫秒 `ws: true` / `Server handshake done.` / `Tcp connection … closed`。这与客户端日志的错误完全对齐。
+
+**1.4.9 vs 1.5.4 对照**：从 GitHub Release 取 `rustdesk-1.4.9-x86_64.deb`，解包进一次性容器，对**同一个本地 hbbs** 开 `allow-websocket='Y'`：
+
+| 客户端 | 日志 | 结果 |
+|---|---|---|
+| 1.4.9（deb 解包） | `start tcp: ws://192.168.100.11:21118` → `rendezvous_mediator.rs:378 unknown RegisterPkResponse` → `websocket.rs:282 Connection reset without closing handshake` | 失败 |
+| 1.5.4（既有解包客户端） | `start tcp: ws://192.168.100.11:21118` → `rendezvous_mediator.rs:579 unknown RegisterPkResponse` → 同样连接重置 | 失败 |
+
+两者现象一致（仅源码行号不同），**排除版本错配**。
+
+**Web 客户端**：官方 Web 客户端与原生客户端共用 `/ws/id`、`/ws/relay` 两个路径（由反代转到 21118/21119）；hbbs 侧不区分「原生 WS」和「Web WS」，只按是否 Binary protobuf 处理。OSS 文档明确这两口「用于 web client」，且**警告**：WS 上 `X-Real-IP`/`X-Forwarded-For` 被无条件信任，直接对公网开放可被伪造 IP 绕过限流；因此上一节给出的 `0.0.0.0/0` 规则**应更正为仅允许反代源**，不通过反代时建议关闭 21118/21119。
+
+**最小可行方案（按成本排序）**：
+
+1. **保持现状**：OSS 架构继续用 21115/21116(UDP+TCP)/21117；原生客户端不开 WS。要公网收敛只能上 Pro。
+2. **Pro 路线**：升级到 RustDesk **Pro ≥1.5.7**（带 license），客户端 `allow-websocket=Y` + ID/中继填**域名**（`api-server` 为 https 时自动 `wss://`），Caddy/Nginx 把 `/ws/id`→21118、`/ws/relay`→21119、读超时 ≥120s、覆盖 `X-Forwarded-For`，只放 443。注意 WS 模式强制中继。
+3. **自改 OSS hbbs**：把 `handle_tcp` 的 `RegisterPk` 分支改成复用 UDP 的注册逻辑并返回 `OK`（第三方 fork 如 CortenDesk/betterdesk 已这样做）；需 Rust 工具链编译与长期跟上游，工作量明显大于 1/2，不在本次范围。
