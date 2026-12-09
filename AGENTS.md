@@ -30,7 +30,7 @@
 - `scripts/`：`scripts/sync-server.js` 跨平台上游同步与补丁管理工具（`npm run sync:server:check` / `sync:server:apply` / `sync:server:export`）
 - `.github/workflows/upstream-sync.yml`：上游定时版本探测与补丁门禁自动化工作流
 - `vendor/rustdesk-server/.upstream-rev`：上游基准仓库、Commit、Tag 与 Patch 映射清单
-- `docs/`：`AUTHENTICATION-OAUTH.md`（Authelia 接入指南与配置范例）、`IMPLEMENTATION-TODO.md`、`OPERATIONS-RUNBOOK.md`、`SE-ARCHITECTURE.md`、`api-server-compat.md`（官方客户端 HTTP API 服务器接口清单、MVP 边界、hbbs 依赖与两条兼容路线，源码位置为单一事实源，勿在此重复）、`api-server-gap.md`（lejianwen/rustdesk-api v2.7 与该契约的逐条覆盖矩阵、语义差异、改动清单；审查结论以这两篇文档为准，勿在此重复）
+- `docs/`：`AUTHENTICATION-OAUTH.md`（Authelia 接入指南与配置范例）、`IMPLEMENTATION-TODO.md`、`OPERATIONS-RUNBOOK.md`、`SE-ARCHITECTURE.md`、`api-server-compat.md`（官方客户端 HTTP API 服务器接口清单、MVP 边界、hbbs 依赖与两条兼容路线，源码位置为单一事实源，勿在此重复）、`api-server-gap.md`（lejianwen/rustdesk-api v2.7 与该契约的逐条覆盖矩阵、语义差异、改动清单）、`feature-matrix.md`（Pro 11 项功能清单 + 客户端三项网络设置的源码/运行证据核对；结论以这三篇为准，勿在此重复）
 
 ## 核心机制
 
@@ -58,7 +58,8 @@
 - 本地验证套路：`go build ./cmd` 需 `GOFLAGS=-mod=mod`（`go.sum` 被 .gitignore）；`go test ./...` 仅 `lib/cache` 的 5 个 Redis 集成测试因无外部 Redis 失败；用临时 SQLite + 回环端口起实例即可 curl 验证 404/HEAD/包装/分页，验证后清理进程。`vendor/` 客户端快照 1.4.9 是语义冲突时的最终判据。
 - 后续在同一仓库的本地分支 `fix/client-contract`（origin 是上游，**未 push**）按清单完成全部非 Pro 项：37 路径覆盖率从 ✅13/⚠️15/❌8 变为 ✅36/⚠️0/❌0（plugin-sign 为 Pro N/A），MVP 6/6。逐项状态、验证证据与偏差理由见 `docs/api-server-gap.md` §9。
 - **偏差须记住**：legacy `POST /api/ab` 改 upsert-only（删除走显式 DELETE，防部分推送丢数据）；2FA 凭据只写日志、不引邮件依赖；heartbeat 指令存内存且重启清空；switch-grant 需用 deploy 登记的设备公钥验签；CORS 默认关闭。
-- 本机没有 `docker`/`Xvfb`（只有 Flutter SDK），无法做无头 GUI 客户端 E2E；API 契约只能靠单测 + curl 验证，不要声称做过客户端联调。
+- 本机没有 `docker`/`Xvfb`（只有 Flutter SDK），无法做无头 GUI 客户端 E2E；API 契约只能靠单测 + curl 验证，不要声称做过客户端联调（生产 Xvfb E2E 由另一会话完成，证据在 `api-server-gap.md` §10）。
+- **Pro 功能清单核对（2026-12-09）**：11 条 = ✅5（用户/设备无上限、并发无代码上限、地址簿、审计、并发细节见文档）/ ⚠️4（2FA 生产关闭、Web 控制台非 Pro、Change ID 仅客户端自改、单中继）/ ❌1（访问控制：官方 hbbs 不回调策略）/ 🔧1（集中设置只有 heartbeat 传输层、无编辑器/持久化）。WebSocket 需公网放行 TCP 21118+21119（本机两口已在监听但不对外）；Disable UDP 切到 TCP 21116，客户端自称 OSS 不支持、未实测；insecure TLS 回退对无 TLS 的 hbbs 无意义。客户端 OIDC 与 `web-sso` 是两套：生产 `/api/login-options` 只有 `webauth` 伪 provider（无真实 OIDC provider），`/_admin` 由 Caddy basic_auth 保护而非 Authelia forward-auth。
 
 ## 关键环境变量（完整表见 README.md）
 
